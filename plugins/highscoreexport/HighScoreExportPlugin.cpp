@@ -1,11 +1,16 @@
 // license:GPLv3+
 
-// Writes the high scores of a running PinMAME game to a JSON file: once when the game starts, then each time they change.
+// Exports the scores of a running PinMAME game to local JSON files:
+// - the high score table, written to a JSON file when the emulation starts and each time it changes
+// - an event log (JSON Lines, one event per line): game start, game end with the final score of each player (whether or not
+//   it made the high score table), and high score table changes
 //
 // It needs nothing from the PinMAME plugin beyond what it already publishes: libpinmame exposes the states decoded from the
 // machine memory through its memory map (PMPI_GROUP_GAMESTATE) as controller state sources, which any plugin may consume.
-// The 'high_scores' section of the map gives one state per field, described as 'high_scores\<field>\<short label>' and named
-// after the entry's label. These states are polled, on the main thread, once per second.
+// Each map leaf is a state described as '<section>\<key>\<label>' and named after its label, for example:
+//   high_scores\score\GC, high_scores\initials\GC      (named 'Grand Champion')
+//   game_state\game_over\Game Over, game_state\current_ball\Ball, game_state\scores\Player 1, game_state\final_scores\Player 1
+// These states are polled, on the main thread, once per second.
 
 #include "plugins/MsgPlugin.h"
 #include "plugins/VPXPlugin.h"
@@ -35,10 +40,12 @@ static uint32_t endpointId = 0;
 static std::filesystem::path prefPath;
 static unsigned int readMemoryId = 0;
 
-MSGPI_FILE_VAL_SETTING(outputFileProp, "OutputFile", "Output file", "JSON file written when high scores change (empty = highscores.json in the VPX preference folder)", true, "", "json", 1024);
+MSGPI_FILE_VAL_SETTING(outputFileProp, "OutputFile", "High score file", "JSON file holding the high score table (empty = highscores.json in the VPX preference folder)", true, "", "json", 1024);
+MSGPI_FILE_VAL_SETTING(eventFileProp, "EventFile", "Event log file", "JSON Lines file events are appended to (empty = highscore-events.jsonl in the VPX preference folder)", true, "", "jsonl", 1024);
 
 LPI_USE_CPP();
 #define LOGI HighScoreExport::LPI_LOGI_CPP
+#define LOGW HighScoreExport::LPI_LOGW_CPP
 #define LOGE HighScoreExport::LPI_LOGE_CPP
 
 LPI_IMPLEMENT_CPP // Implement shared log support
@@ -52,30 +59,55 @@ struct HighScoreEntry
    bool operator==(const HighScoreEntry&) const = default;
 };
 
+// One reading of the states of the watched game
+struct Snapshot
+{
+   std::vector<HighScoreEntry> highScores;
+   std::optional<bool> gameOver; // Not set if the map has no game_over state
+   int currentBall = 0;
+   int playerCount = 0;
+   std::vector<double> scores; // Score memory, per player
+   std::vector<double> finalScores; // Final scores kept by some platforms after a game, per player (empty if not in the map)
+   bool ignoreScores = false; // Score memory holds something else (for example the high score shown in attract mode)
+};
+
 // PinMAME controllers and the memory map states of their running game. Both lists are only mutated on the main thread.
 static std::unique_ptr<CtrlItemConsumer<ControllerDef>> controllers;
 static std::unique_ptr<CtrlItemConsumer<StateSrcId>> stateSources;
 
 // Main thread only
 static std::string gameId; // Game being watched (copied, the controller list may change)
-static bool watching = false; // A game with high scores in its memory map is running
+static bool watching = false; // A game with a memory map is running
 static bool pollQueued = false;
 static bool unloading = false;
-static std::vector<HighScoreEntry> lastWritten; // Scores last written to the file
-static std::optional<std::vector<HighScoreEntry>> pendingScores; // Changed scores seen once, written if the next poll reads them again
+
+static std::vector<HighScoreEntry> lastWritten; // High scores last written to the file
+static std::optional<std::vector<HighScoreEntry>> pendingScores; // Changed high scores seen once, written if the next poll reads them again
+
+// Game tracking. 'game_over' must be read identically on two consecutive polls to be taken into account: it is read
+// unsynchronized with the emulation, and machines hold transient values while booting.
+enum class GamePhase { Unknown, Attract, Playing };
+static GamePhase gamePhase = GamePhase::Unknown;
+static std::optional<bool> confirmedGameOver;
+static std::optional<bool> candidateGameOver;
+static std::chrono::steady_clock::time_point gameStartTime;
+static int lastPlayerCount = 0; // Last readings while playing, used if the machine clears them at game over
+static std::vector<double> lastScores;
+static bool warnedNoGameOver = false;
 
 static constexpr std::string_view highScoresPrefix = "high_scores\\"sv;
+static constexpr std::string_view gameStatePrefix = "game_state\\"sv;
 
-static bool HasHighScores(const StateSrcId& src)
+static bool HasGameStates(const StateSrcId& src)
 {
    return std::any_of(src.stateDefs, src.stateDefs + (src.stateDefs ? src.nStates : 0u),
-      [](const StateDef& def) { return def.desc != nullptr && std::string_view(def.desc).starts_with(highScoresPrefix); });
+      [](const StateDef& def) { return def.desc != nullptr && (std::string_view(def.desc).starts_with(highScoresPrefix) || std::string_view(def.desc).starts_with(gameStatePrefix)); });
 }
 
-// Memory map states of the first PinMAME game that has high scores. Must be called inside stateSources->With
+// Memory map states of the first PinMAME game that has some. Must be called inside stateSources->With
 static const StateSrcId* FindGameStates(const std::vector<StateSrcId>& items)
 {
-   const auto it = std::ranges::find_if(items, [](const StateSrcId& src) { return src.id.resId == PMPI_GROUP_GAMESTATE && HasHighScores(src); });
+   const auto it = std::ranges::find_if(items, [](const StateSrcId& src) { return src.id.resId == PMPI_GROUP_GAMESTATE && HasGameStates(src); });
    return it == items.end() ? nullptr : &*it;
 }
 
@@ -90,79 +122,108 @@ static bool IsMachineRunning()
    return msg.read == 1;
 }
 
-// Rebuild the entries from the 'high_scores' states, pairing the fields that share a label and short label, sorted by descending score.
-// Must be called on the main thread, inside stateSources->With: the getters read the machine memory unsynchronized and the
-// string ones return a buffer reused by the next call.
-static std::vector<HighScoreEntry> DecodeHighScores(const StateSrcId& src)
+static std::optional<double> ReadNumber(const StateDef& def)
 {
-   std::vector<HighScoreEntry> scores;
+   union { uint8_t u8; uint16_t u16; uint32_t u32; uint64_t u64; int8_t i8; int16_t i16; int32_t i32; int64_t i64; float f; double d; } v {};
+   def.GetState(def.callContext, &v);
+   switch (def.dataFormat)
+   {
+   case CTLPI_STATE_FORMAT_UINT8: return v.u8;
+   case CTLPI_STATE_FORMAT_UINT16: return v.u16;
+   case CTLPI_STATE_FORMAT_UINT32: return v.u32;
+   case CTLPI_STATE_FORMAT_UINT64: return static_cast<double>(v.u64);
+   case CTLPI_STATE_FORMAT_INT8: return v.i8;
+   case CTLPI_STATE_FORMAT_INT16: return v.i16;
+   case CTLPI_STATE_FORMAT_INT32: return v.i32;
+   case CTLPI_STATE_FORMAT_INT64: return static_cast<double>(v.i64);
+   case CTLPI_STATE_FORMAT_FLOAT: return v.f;
+   case CTLPI_STATE_FORMAT_DOUBLE: return v.d;
+   default: return std::nullopt;
+   }
+}
+
+// Read every state of interest once. Must be called on the main thread, inside stateSources->With: the getters read the machine
+// memory unsynchronized and the string ones return a buffer reused by the next call.
+static Snapshot ReadSnapshot(const StateSrcId& src)
+{
+   Snapshot snap;
    for (unsigned int i = 0; i < src.nStates; i++)
    {
       const StateDef& def = src.stateDefs[i];
       if (def.GetState == nullptr || def.desc == nullptr)
          continue;
       const std::string_view path = def.desc;
-      if (!path.starts_with(highScoresPrefix))
+      const std::string_view prefix = path.starts_with(highScoresPrefix) ? highScoresPrefix : path.starts_with(gameStatePrefix) ? gameStatePrefix : ""sv;
+      if (prefix.empty())
          continue;
-      const size_t sep = path.find('\\', highScoresPrefix.length());
+      const size_t sep = path.find('\\', prefix.length());
       if (sep == std::string_view::npos)
          continue;
-      const std::string_view field = path.substr(highScoresPrefix.length(), sep - highScoresPrefix.length());
-      if (field != "score"sv && field != "initials"sv)
+      const std::string_view key = path.substr(prefix.length(), sep - prefix.length());
+
+      if (prefix == gameStatePrefix)
+      {
+         if (def.dataFormat == CTLPI_STATE_FORMAT_STRING)
+            continue;
+         const std::optional<double> value = ReadNumber(def);
+         if (!value)
+            continue;
+         // Map entries are sorted by group then name, so 'Player 1'..'Player 4' come in order
+         if (key == "game_over"sv)
+            snap.gameOver = *value != 0.;
+         else if (key == "current_ball"sv)
+            snap.currentBall = static_cast<int>(*value);
+         else if (key == "player_count"sv)
+            snap.playerCount = static_cast<int>(*value);
+         else if (key == "ignore_scores"sv)
+            snap.ignoreScores = *value != 0.;
+         else if (key == "scores"sv)
+            snap.scores.push_back(*value);
+         else if (key == "final_scores"sv)
+            snap.finalScores.push_back(*value);
+         continue;
+      }
+
+      // High score table: pair the fields that share a label and short label
+      if (key != "score"sv && key != "initials"sv)
          continue;
       const std::string shortLabel(path.substr(sep + 1));
       const std::string label = def.name ? def.name : "";
-
-      auto it = std::ranges::find_if(scores, [&](const HighScoreEntry& e) { return e.shortLabel == shortLabel && e.label == label; });
-      if (it == scores.end())
+      auto it = std::ranges::find_if(snap.highScores, [&](const HighScoreEntry& e) { return e.shortLabel == shortLabel && e.label == label; });
+      if (it == snap.highScores.end())
       {
-         scores.push_back({ label, shortLabel, {}, 0. });
-         it = scores.end() - 1;
+         snap.highScores.push_back({ label, shortLabel, {}, 0. });
+         it = snap.highScores.end() - 1;
       }
-
       if (def.dataFormat == CTLPI_STATE_FORMAT_STRING)
       {
          const char* str = nullptr;
          def.GetState(def.callContext, &str); // Owned by libpinmame and reused by the next call: copied right away
-         if (field == "initials"sv && str)
+         if (key == "initials"sv && str)
             it->initials = str;
       }
-      else if (field == "score"sv)
-      {
-         union { uint8_t u8; uint16_t u16; uint32_t u32; uint64_t u64; int8_t i8; int16_t i16; int32_t i32; int64_t i64; float f; double d; } v {};
-         def.GetState(def.callContext, &v);
-         switch (def.dataFormat)
-         {
-         case CTLPI_STATE_FORMAT_UINT8: it->score = v.u8; break;
-         case CTLPI_STATE_FORMAT_UINT16: it->score = v.u16; break;
-         case CTLPI_STATE_FORMAT_UINT32: it->score = v.u32; break;
-         case CTLPI_STATE_FORMAT_UINT64: it->score = static_cast<double>(v.u64); break;
-         case CTLPI_STATE_FORMAT_INT8: it->score = v.i8; break;
-         case CTLPI_STATE_FORMAT_INT16: it->score = v.i16; break;
-         case CTLPI_STATE_FORMAT_INT32: it->score = v.i32; break;
-         case CTLPI_STATE_FORMAT_INT64: it->score = static_cast<double>(v.i64); break;
-         case CTLPI_STATE_FORMAT_FLOAT: it->score = v.f; break;
-         case CTLPI_STATE_FORMAT_DOUBLE: it->score = v.d; break;
-         default: break;
-         }
-      }
+      else if (key == "score"sv)
+         it->score = ReadNumber(def).value_or(0.);
    }
-   std::stable_sort(scores.begin(), scores.end(), [](const HighScoreEntry& a, const HighScoreEntry& b) { return a.score > b.score; });
-   return scores;
+   std::stable_sort(snap.highScores.begin(), snap.highScores.end(), [](const HighScoreEntry& a, const HighScoreEntry& b) { return a.score > b.score; });
+   return snap;
 }
 
-// Scores of the watched game, or nothing if it is not running anymore
-static std::optional<std::vector<HighScoreEntry>> ReadHighScores()
+// States of the watched game, or nothing if it is not running anymore
+static std::optional<Snapshot> Read()
 {
    if (!IsMachineRunning())
       return std::nullopt;
    return stateSources->With(
-      [](const std::vector<StateSrcId>& items) -> std::optional<std::vector<HighScoreEntry>>
+      [](const std::vector<StateSrcId>& items) -> std::optional<Snapshot>
       {
          const StateSrcId* src = FindGameStates(items);
-         return src ? std::optional(DecodeHighScores(*src)) : std::nullopt;
+         return src ? std::optional(ReadSnapshot(*src)) : std::nullopt;
       });
 }
+
+///////////////////////////////////////////////////////////////////////////////
+// Output
 
 static std::string JsonEscape(const std::string& text)
 {
@@ -187,32 +248,38 @@ static std::string JsonEscape(const std::string& text)
    return out;
 }
 
-static std::filesystem::path GetOutputPath()
-{
-   const std::string configured = outputFileProp_Get();
-   if (!configured.empty())
-      return PluginStrings::PathFromUTF8(configured);
-   return prefPath / "highscores.json";
-}
+static std::string Timestamp() { return std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now())); }
+static std::string GameKey() { return JsonEscape(std::string(CtrlGetGameKey(gameId.c_str()))); }
 
-static void WriteHighScores(const std::vector<HighScoreEntry>& scores, const char* reason)
+static std::string HighScoresJson(const std::vector<HighScoreEntry>& scores, const std::string_view indent)
 {
-   std::string json = "{\n";
-   json += std::format("  \"game\": \"{}\",\n", JsonEscape(std::string(CtrlGetGameKey(gameId.c_str()))));
-   json += std::format("  \"timestamp\": \"{:%FT%TZ}\",\n", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
-   json += std::format("  \"reason\": \"{}\",\n", reason);
-   json += "  \"highScores\": [";
+   std::string json = "[";
    for (size_t i = 0; i < scores.size(); i++)
    {
       const HighScoreEntry& e = scores[i];
-      json += i == 0 ? "\n" : ",\n";
-      json += std::format("    {{ \"label\": \"{}\", \"shortLabel\": \"{}\", \"initials\": \"{}\", \"score\": {:.0f} }}",
+      json += i == 0 ? "" : ",";
+      json += std::format("{}{{ \"label\": \"{}\", \"shortLabel\": \"{}\", \"initials\": \"{}\", \"score\": {:.0f} }}", indent,
          JsonEscape(e.label), JsonEscape(e.shortLabel), JsonEscape(e.initials), e.score);
    }
-   json += scores.empty() ? "]\n}\n" : "\n  ]\n}\n";
+   json += scores.empty() || !indent.starts_with('\n') ? "]" : "\n  ]"; // Event log lines must stay on one line
+   return json;
+}
+
+static std::filesystem::path SettingPath(const std::string& configured, const char* defaultName)
+{
+   return configured.empty() ? prefPath / defaultName : PluginStrings::PathFromUTF8(configured);
+}
+
+static void WriteHighScoreFile(const std::vector<HighScoreEntry>& scores, const char* reason)
+{
+   std::string json = "{\n";
+   json += std::format("  \"game\": \"{}\",\n", GameKey());
+   json += std::format("  \"timestamp\": \"{}\",\n", Timestamp());
+   json += std::format("  \"reason\": \"{}\",\n", reason);
+   json += "  \"highScores\": " + HighScoresJson(scores, "\n    ") + "\n}\n";
 
    // Write then rename, so that external readers never see a partial file
-   const std::filesystem::path path = GetOutputPath();
+   const std::filesystem::path path = SettingPath(outputFileProp_Get(), "highscores.json");
    std::filesystem::path tmpPath = path;
    tmpPath += ".tmp";
    {
@@ -226,39 +293,160 @@ static void WriteHighScores(const std::vector<HighScoreEntry>& scores, const cha
    std::error_code ec;
    std::filesystem::rename(tmpPath, path, ec);
    if (ec)
-   {
       LOGE("Failed to write high scores to "s + PluginStrings::PathToUTF8(path) + ": "s + ec.message());
-      return;
-   }
-   LOGI("High scores ("s + reason + ") written to "s + PluginStrings::PathToUTF8(path));
 }
 
-// Main thread, once per second while a game is watched. A change is only written once two consecutive polls read it identically:
-// the machine memory is read unsynchronized with the emulation thread, and machines rewrite their table in several steps
-// (shifting entries, then initials), so a single read may catch a torn or intermediate state.
+// Append one event (a JSON object without its braces) as a line of the event log
+static void AppendEvent(const std::string& type, const std::string& fields)
+{
+   const std::string line = std::format("{{\"type\": \"{}\", \"timestamp\": \"{}\", \"game\": \"{}\"{}{}}}\n", type, Timestamp(), GameKey(), fields.empty() ? "" : ", ", fields);
+   const std::filesystem::path path = SettingPath(eventFileProp_Get(), "highscore-events.jsonl");
+   std::ofstream file(path, std::ios::binary | std::ios::app);
+   if (!file.is_open() || !file.write(line.data(), static_cast<std::streamsize>(line.size())))
+      LOGE("Failed to append to "s + PluginStrings::PathToUTF8(path));
+}
+
+static void OnHighScores(const std::vector<HighScoreEntry>& scores, const char* reason)
+{
+   WriteHighScoreFile(scores, reason);
+   AppendEvent("high_scores", std::format("\"reason\": \"{}\", \"highScores\": {}", reason, HighScoresJson(scores, " ")));
+   LOGI("High scores ("s + reason + ") exported"s);
+}
+
+static void OnGameEnd(int playerCount, const std::vector<double>& scores, bool complete)
+{
+   const int players = std::clamp(playerCount, 1, std::max(1, static_cast<int>(scores.size())));
+   std::string list = "[";
+   for (int i = 0; i < players && i < static_cast<int>(scores.size()); i++)
+      list += std::format("{}{{ \"player\": {}, \"score\": {:.0f} }}", i == 0 ? "" : ", ", i + 1, scores[i]);
+   list += "]";
+   const auto duration = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - gameStartTime).count();
+   AppendEvent("game_end", std::format("\"complete\": {}, \"duration\": {}, \"players\": {}, \"scores\": {}", complete ? "true" : "false", duration, players, list));
+   LOGI(std::format("Game ended ({}), {} player(s)", complete ? "game over" : "emulation stopped", players));
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Change detection
+
+// High score table: written once two consecutive polls read the same change (the machine rewrites its table in several steps,
+// shifting entries then initials, and a single unsynchronized read may catch a torn or intermediate state)
+static void UpdateHighScores(std::vector<HighScoreEntry> current)
+{
+   if (current == lastWritten)
+      pendingScores.reset(); // Transient difference, gone again
+   else if (!pendingScores || *pendingScores != current)
+      pendingScores = std::move(current); // First sighting: wait for the next poll to confirm it
+   else
+   {
+      pendingScores.reset();
+      lastWritten = std::move(current);
+      OnHighScores(lastWritten, "changed");
+   }
+}
+
+static int PlayerCount(const Snapshot& snap)
+{
+   if (snap.playerCount >= 1 && snap.playerCount <= static_cast<int>(snap.scores.size()))
+      return snap.playerCount;
+   // Not decodable: count the players that scored
+   int n = 0;
+   for (size_t i = 0; i < snap.scores.size(); i++)
+      if (snap.scores[i] > 0.)
+         n = static_cast<int>(i) + 1;
+   return n;
+}
+
+// Game start and end, from the game_over state: a game starts when it turns false (with a ball in play) after the machine was
+// seen in attract mode, and ends when it turns true again
+static void UpdateGame(const Snapshot& snap)
+{
+   if (!snap.gameOver)
+   {
+      if (!warnedNoGameOver)
+         LOGW("The memory map of '"s + gameId + "' has no game_over state: game start and end are not reported"s);
+      warnedNoGameOver = true;
+      return;
+   }
+   if (gamePhase == GamePhase::Playing && !*snap.gameOver && !snap.ignoreScores)
+   {
+      lastScores = snap.scores;
+      lastPlayerCount = PlayerCount(snap);
+   }
+   if (confirmedGameOver != snap.gameOver)
+   {
+      if (candidateGameOver != snap.gameOver)
+      {
+         candidateGameOver = snap.gameOver; // First sighting: wait for the next poll to confirm it
+         return;
+      }
+      candidateGameOver.reset();
+      confirmedGameOver = snap.gameOver;
+      if (*snap.gameOver)
+      {
+         if (gamePhase == GamePhase::Playing)
+         {
+            // Final scores: the platform's own copy if it keeps one, else the score memory, else the last reading while playing
+            const auto any = [](const std::vector<double>& v) { return std::ranges::any_of(v, [](double s) { return s > 0.; }); };
+            const std::vector<double>& scores = any(snap.finalScores) ? snap.finalScores : (!snap.ignoreScores && any(snap.scores)) ? snap.scores : lastScores;
+            OnGameEnd(lastPlayerCount, scores, true);
+         }
+         gamePhase = GamePhase::Attract;
+         return;
+      }
+   }
+   else
+      candidateGameOver.reset();
+
+   // game_over is confirmed false: a game starts once a ball is in play (the ball counter may be set a bit after game_over
+   // turned false), but only after the machine was seen in attract mode, not on transient values while it boots
+   if (gamePhase == GamePhase::Attract && !*confirmedGameOver && snap.currentBall >= 1)
+   {
+      gamePhase = GamePhase::Playing;
+      gameStartTime = std::chrono::steady_clock::now();
+      lastScores = snap.scores;
+      lastPlayerCount = PlayerCount(snap);
+      AppendEvent("game_start", "");
+      LOGI("Game started"s);
+   }
+}
+
+// A game in progress when the emulation stops (table exited) is reported with what was last read
+static void EndTracking()
+{
+   if (gamePhase == GamePhase::Playing)
+      OnGameEnd(lastPlayerCount, lastScores, false);
+   gamePhase = GamePhase::Unknown;
+   confirmedGameOver.reset();
+   candidateGameOver.reset();
+   lastScores.clear();
+   lastPlayerCount = 0;
+   warnedNoGameOver = false;
+}
+
+// Main thread, once per second while a game is watched
 static void MSGPIAPI Poll(void*)
 {
    pollQueued = false;
    if (unloading || !watching)
       return;
-   if (std::optional<std::vector<HighScoreEntry>> current = ReadHighScores(); current)
+   if (std::optional<Snapshot> snap = Read(); snap)
    {
-      if (*current == lastWritten)
-         pendingScores.reset(); // Transient difference, gone again
-      else if (!pendingScores || *pendingScores != *current)
-         pendingScores = std::move(*current); // First sighting: wait for the next poll to confirm it
-      else
-      {
-         pendingScores.reset();
-         lastWritten = std::move(*current);
-         WriteHighScores(lastWritten, "changed");
-      }
+      UpdateHighScores(std::move(snap->highScores));
+      UpdateGame(*snap);
    }
    pollQueued = true;
    msgApi->RunOnMainThread(endpointId, 1., Poll, nullptr);
 }
 
-// Main thread, after the state sources changed: start watching a game whose memory map has high scores, or stop
+// Main thread, before the state sources change: stop reading them (nothing borrowed from them is kept between polls)
+static void OnStateSourcesAboutToChange()
+{
+   if (watching)
+      EndTracking();
+   watching = false;
+}
+
+// Main thread, after the state sources changed: start watching a game that has a memory map
 static void OnStateSourcesChanged()
 {
    watching = false;
@@ -280,12 +468,15 @@ static void OnStateSourcesChanged()
          if (const auto it = std::ranges::find_if(items, [&](const ControllerDef& c) { return c.endpointId == *gameEndpoint; }); it != items.end())
             gameId = it->gameId;
       });
-   std::optional<std::vector<HighScoreEntry>> initial = ReadHighScores();
+   std::optional<Snapshot> initial = Read();
    if (!initial)
       return; // States of a machine that is not running
    watching = true;
-   lastWritten = std::move(*initial);
-   WriteHighScores(lastWritten, "start");
+   EndTracking(); // Fresh game tracking state
+   lastWritten = std::move(initial->highScores);
+   if (!lastWritten.empty())
+      OnHighScores(lastWritten, "start");
+   UpdateGame(*initial);
    if (!pollQueued)
    {
       pollQueued = true;
@@ -305,6 +496,7 @@ MSGPI_EXPORT void MSGPIAPI HighScoreExportPluginLoad(const uint32_t sessionId, c
    LPISetup(endpointId, msgApi);
 
    msgApi->RegisterSetting(endpointId, &outputFileProp);
+   msgApi->RegisterSetting(endpointId, &eventFileProp);
 
    VPXPluginAPI* vpxApi = nullptr;
    const unsigned int getVpxApiId = msgApi->GetMsgID(VPXPI_NAMESPACE, VPXPI_MSG_GET_API);
@@ -332,7 +524,7 @@ MSGPI_EXPORT void MSGPIAPI HighScoreExportPluginLoad(const uint32_t sessionId, c
          controllers->With([&items](const std::vector<ControllerDef>& ctrls)
             { std::erase_if(items, [&ctrls](const StateSrcId& src) { return std::ranges::none_of(ctrls, [&src](const ControllerDef& c) { return c.endpointId == src.id.endpointId; }); }); });
       },
-      []() { watching = false; }, // Nothing borrowed from the sources is kept between calls: stop polling is enough
+      []() { OnStateSourcesAboutToChange(); },
       []() { OnStateSourcesChanged(); });
    controllers->Subscribe();
    stateSources->Subscribe();
@@ -342,6 +534,8 @@ MSGPI_EXPORT void MSGPIAPI HighScoreExportPluginUnload()
 {
    // Stop polling first: the flush below runs the pending poll, which then does not queue another one
    unloading = true;
+   if (watching)
+      EndTracking();
    watching = false;
    msgApi->FlushPendingCallbacks(endpointId);
    stateSources->Unsubscribe();
