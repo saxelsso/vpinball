@@ -1,28 +1,28 @@
 # plugin CMake file to be included in main project CMakelists
 
-# --- HighScoreExport plugin ---
+# --- GameEvent plugin ---
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 99)
 
 set(RUNTIME_LIBS_DIR "${CMAKE_SOURCE_DIR}/third-party/runtime-libs/${PLATFORM}-${ARCH}")
 
-set(HIGHSCOREEXPORT_PLUGIN_SOURCES 
-   plugins/highscoreexport/HighScoreExportPlugin.cpp
+set(GAMEEVENT_PLUGIN_SOURCES 
+   plugins/gameevent/GameEventPlugin.cpp
 )
 
 if(BUILD_SHARED)
-   add_library(HighScoreExportPlugin MODULE ${HIGHSCOREEXPORT_PLUGIN_SOURCES})
+   add_library(GameEventPlugin MODULE ${GAMEEVENT_PLUGIN_SOURCES})
 
-   target_include_directories(HighScoreExportPlugin PUBLIC
+   target_include_directories(GameEventPlugin PUBLIC
       ${CMAKE_SOURCE_DIR}/third-party/include
       plugins
-      plugins/highscoreexport
+      plugins/gameevent
    )
 
    if(PLATFORM STREQUAL "windows" OR PLATFORM STREQUAL "windows-mingw")
       if(MSVC)
-         set_target_properties(HighScoreExportPlugin PROPERTIES
+         set_target_properties(GameEventPlugin PROPERTIES
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
          )
          set(OPT_COMMON
@@ -44,39 +44,39 @@ if(BUILD_SHARED)
             /std:c++20
             $<$<NOT:$<STREQUAL:${ARCH},x64>>:/arch:SSE2>
          )
-         target_compile_options(HighScoreExportPlugin PUBLIC
+         target_compile_options(GameEventPlugin PUBLIC
             $<$<CONFIG:Release>:$<$<COMPILE_LANGUAGE:CXX>:${OPT_COMMON}>>
             $<$<CONFIG:Release>:$<$<COMPILE_LANGUAGE:C>:${OPT_COMMON}>>
          )
-         target_link_options(HighScoreExportPlugin PUBLIC
+         target_link_options(GameEventPlugin PUBLIC
             $<$<CONFIG:Release>:/INCREMENTAL:NO>
             $<$<CONFIG:Release>:/OPT:REF>
             $<$<CONFIG:Release>:/OPT:ICF>
             $<$<CONFIG:Release>:/LTCG>
          )
       endif()
-      set_target_properties(HighScoreExportPlugin PROPERTIES
+      set_target_properties(GameEventPlugin PROPERTIES
          PREFIX ""
-         OUTPUT_NAME "$<IF:$<STREQUAL:${ARCH},x64>,plugin-highscoreexport64,plugin-highscoreexport>"
+         OUTPUT_NAME "$<IF:$<STREQUAL:${ARCH},x64>,plugin-gameevent64,plugin-gameevent>"
       )
    else()
-      set_target_properties(HighScoreExportPlugin PROPERTIES
+      set_target_properties(GameEventPlugin PROPERTIES
          PREFIX ""
-         OUTPUT_NAME "plugin-highscoreexport"
+         OUTPUT_NAME "plugin-gameevent"
       )
       if(PLATFORM STREQUAL "macos")
-         set_target_properties(HighScoreExportPlugin PROPERTIES
+         set_target_properties(GameEventPlugin PROPERTIES
             SUFFIX ".dylib"
          )
       endif()
    endif()
 
-   set_target_properties(HighScoreExportPlugin PROPERTIES
-      LIBRARY_OUTPUT_DIRECTORY "${PLUGINS_DIR}/highscoreexport"
+   set_target_properties(GameEventPlugin PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${PLUGINS_DIR}/gameevent"
    )
 
-   add_custom_command(TARGET HighScoreExportPlugin POST_BUILD
-      COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_SOURCE_DIR}/plugins/highscoreexport/plugin.cfg" "${PLUGINS_DIR}/highscoreexport/plugin.cfg"
+   add_custom_command(TARGET GameEventPlugin POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_SOURCE_DIR}/plugins/gameevent/plugin.cfg" "${PLUGINS_DIR}/gameevent/plugin.cfg"
    )
 
 endif()
@@ -84,17 +84,17 @@ endif()
 if(BUILD_STATIC)
    add_compile_options(-fPIC)
 
-   add_library(HighScoreExportPlugin STATIC ${HIGHSCOREEXPORT_PLUGIN_SOURCES})
+   add_library(GameEventPlugin STATIC ${GAMEEVENT_PLUGIN_SOURCES})
 
-   target_include_directories(HighScoreExportPlugin PUBLIC
+   target_include_directories(GameEventPlugin PUBLIC
       ${CMAKE_SOURCE_DIR}/third-party/include
       plugins
-      plugins/highscoreexport
+      plugins/gameevent
    )
 
-   set_target_properties(HighScoreExportPlugin PROPERTIES
+   set_target_properties(GameEventPlugin PROPERTIES
       PREFIX ""
-      OUTPUT_NAME "plugin-highscoreexport"
+      OUTPUT_NAME "plugin-gameevent"
    )
 endif()
 

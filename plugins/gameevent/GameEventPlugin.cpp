@@ -14,6 +14,9 @@
 //   audits\B.4 FEATURE AUDS.\24\TROLLS! START         (groups and numbering are the machine's own)
 //   game_state\game_over\Game Over, game_state\current_ball\Ball, game_state\scores\Player 1, game_state\final_scores\Player 1
 // These states are polled, on the main thread, once per second.
+//
+// Every event, and the high score file, carries a 'version': the format version of what is written, raised whenever a change
+// could break an existing reader (fields added to an event do not count).
 
 #include "plugins/MsgPlugin.h"
 #include "plugins/VPXPlugin.h"
@@ -36,7 +39,7 @@ using namespace std::string_literals;
 using namespace std::string_view_literals;
 using namespace PinballPlugin::Controller;
 
-namespace HighScoreExport {
+namespace GameEvent {
 
 static const MsgPluginAPI* msgApi = nullptr;
 static uint32_t endpointId = 0;
@@ -44,12 +47,12 @@ static std::filesystem::path prefPath;
 static unsigned int readMemoryId = 0;
 
 MSGPI_FILE_VAL_SETTING(outputFileProp, "OutputFile", "High score file", "JSON file holding the high score table (empty = highscores.json in the VPX preference folder)", true, "", "json", 1024);
-MSGPI_FILE_VAL_SETTING(eventFileProp, "EventFile", "Event log file", "JSON Lines file events are appended to (empty = highscore-events.jsonl in the VPX preference folder)", true, "", "jsonl", 1024);
+MSGPI_FILE_VAL_SETTING(eventFileProp, "EventFile", "Event log file", "JSON Lines file events are appended to (empty = game-events.jsonl in the VPX preference folder)", true, "", "jsonl", 1024);
 
 LPI_USE_CPP();
-#define LOGI HighScoreExport::LPI_LOGI_CPP
-#define LOGW HighScoreExport::LPI_LOGW_CPP
-#define LOGE HighScoreExport::LPI_LOGE_CPP
+#define LOGI GameEvent::LPI_LOGI_CPP
+#define LOGW GameEvent::LPI_LOGW_CPP
+#define LOGE GameEvent::LPI_LOGE_CPP
 
 LPI_IMPLEMENT_CPP // Implement shared log support
 
@@ -150,6 +153,8 @@ static std::vector<AuditValue> attractAudits; // Audits last read with the game 
 static std::vector<AuditValue> gameStartAudits;
 static std::vector<AuditValue> lastAudits; // Last reading while playing
 static bool warnedNoGameOver = false;
+
+static constexpr int formatVersion = 1; // Written as 'version' (see the top of this file)
 
 static constexpr std::string_view highScoresPrefix = "high_scores\\"sv;
 static constexpr std::string_view gameStatePrefix = "game_state\\"sv;
@@ -396,6 +401,7 @@ static std::string ChampionsJson(const std::vector<ChampionEntry>& champions, co
 static void WriteHighScoreFile(const char* reason)
 {
    std::string json = "{\n";
+   json += std::format("  \"version\": {},\n", formatVersion);
    json += std::format("  \"game\": \"{}\",\n", GameKey());
    json += std::format("  \"timestamp\": \"{}\",\n", Timestamp());
    json += std::format("  \"reason\": \"{}\",\n", reason);
@@ -425,8 +431,8 @@ static void WriteHighScoreFile(const char* reason)
 // Append one event (a JSON object without its braces) as a line of the event log
 static void AppendEvent(const std::string& type, const std::string& fields)
 {
-   const std::string line = std::format("{{\"type\": \"{}\", \"timestamp\": \"{}\", \"game\": \"{}\"{}{}}}\n", type, Timestamp(), GameKey(), fields.empty() ? "" : ", ", fields);
-   const std::filesystem::path path = SettingPath(eventFileProp_Get(), "highscore-events.jsonl");
+   const std::string line = std::format("{{\"type\": \"{}\", \"version\": {}, \"timestamp\": \"{}\", \"game\": \"{}\"{}{}}}\n", type, formatVersion, Timestamp(), GameKey(), fields.empty() ? "" : ", ", fields);
+   const std::filesystem::path path = SettingPath(eventFileProp_Get(), "game-events.jsonl");
    std::ofstream file(path, std::ios::binary | std::ios::app);
    if (!file.is_open() || !file.write(line.data(), static_cast<std::streamsize>(line.size())))
       LOGE("Failed to append to "s + PluginStrings::PathToUTF8(path));
@@ -659,9 +665,9 @@ static void OnStateSourcesChanged()
 
 }
 
-using namespace HighScoreExport;
+using namespace GameEvent;
 
-MSGPI_EXPORT void MSGPIAPI HighScoreExportPluginLoad(const uint32_t sessionId, const MsgPluginAPI* api)
+MSGPI_EXPORT void MSGPIAPI GameEventPluginLoad(const uint32_t sessionId, const MsgPluginAPI* api)
 {
    msgApi = api;
    endpointId = sessionId;
@@ -703,7 +709,7 @@ MSGPI_EXPORT void MSGPIAPI HighScoreExportPluginLoad(const uint32_t sessionId, c
    stateSources->Subscribe();
 }
 
-MSGPI_EXPORT void MSGPIAPI HighScoreExportPluginUnload()
+MSGPI_EXPORT void MSGPIAPI GameEventPluginUnload()
 {
    // Stop polling first: the flush below runs the pending poll, which then does not queue another one
    unloading = true;
