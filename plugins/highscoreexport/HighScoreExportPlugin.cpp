@@ -1,14 +1,17 @@
 // license:GPLv3+
 
 // Exports the scores of a running PinMAME game to local JSON files:
-// - the high score table, written to a JSON file when the emulation starts and each time it changes
-// - an event log (JSON Lines, one event per line): game start, game end with the final score of each player (whether or not
-//   it made the high score table), and high score table changes
+// - the high score table and the mode champions, written to a JSON file when the emulation starts and each time they change
+// - an event log (JSON Lines, one event per line): game start; game end with the final score of each player (whether or not
+//   it made the high score table) and what the machine's audits counted during the game; high score table and mode champion
+//   changes
 //
 // It needs nothing from the PinMAME plugin beyond what it already publishes: libpinmame exposes the states decoded from the
 // machine memory through its memory map (PMPI_GROUP_GAMESTATE) as controller state sources, which any plugin may consume.
 // Each map leaf is a state described as '<section>\<key>\<label>' and named after its label, for example:
 //   high_scores\score\GC, high_scores\initials\GC      (named 'Grand Champion')
+//   mode_champions\score\Castle Champ, mode_champions\initials\Castle Champ, mode_champions\counter\King #1
+//   audits\B.4 FEATURE AUDS.\24\TROLLS! START         (groups and numbering are the machine's own)
 //   game_state\game_over\Game Over, game_state\current_ball\Ball, game_state\scores\Player 1, game_state\final_scores\Player 1
 // These states are polled, on the main thread, once per second.
 
@@ -59,10 +62,30 @@ struct HighScoreEntry
    bool operator==(const HighScoreEntry&) const = default;
 };
 
+// A mode champion: initials and any number of values (most have a 'score', some a 'counter', 'nth_time'...)
+struct ChampionEntry
+{
+   std::string label; // 'Castle Champion'
+   std::string shortLabel; // 'Castle Champ' (the label if the map gives no short label)
+   std::string initials;
+   std::vector<std::pair<std::string, double>> values; // Map field name, value
+   bool operator==(const ChampionEntry&) const = default;
+};
+
+// An audit counter of the machine
+struct AuditValue
+{
+   std::string group; // Audit group as the map names it ('B.4 FEATURE AUDS.'), empty if none
+   std::string label; // 'TROLLS! START'
+   double value = 0.;
+};
+
 // One reading of the states of the watched game
 struct Snapshot
 {
    std::vector<HighScoreEntry> highScores;
+   std::vector<ChampionEntry> modeChampions;
+   std::vector<AuditValue> audits; // Numeric audits, always in the same order for a given map
    std::optional<bool> gameOver; // Not set if the map has no game_over state
    int currentBall = 0;
    int playerCount = 0;
@@ -81,8 +104,38 @@ static bool watching = false; // A game with a memory map is running
 static bool pollQueued = false;
 static bool unloading = false;
 
-static std::vector<HighScoreEntry> lastWritten; // High scores last written to the file
-static std::optional<std::vector<HighScoreEntry>> pendingScores; // Changed high scores seen once, written if the next poll reads them again
+// A table read from the machine (high scores, mode champions), reported once two consecutive polls read the same change: the
+// machine rewrites its tables in several steps (shifting entries then initials), and a single unsynchronized read may catch a
+// torn or intermediate state
+template <typename T> struct ConfirmedTable
+{
+   std::vector<T> reported; // Last reported content
+   std::optional<std::vector<T>> pending; // Changed content seen once
+
+   void Reset(std::vector<T> initial)
+   {
+      reported = std::move(initial);
+      pending.reset();
+   }
+
+   // True when a change was confirmed (and is now in 'reported')
+   bool Update(std::vector<T> current)
+   {
+      if (current == reported)
+         pending.reset(); // Transient difference, gone again
+      else if (!pending || *pending != current)
+         pending = std::move(current); // First sighting: wait for the next poll to confirm it
+      else
+      {
+         pending.reset();
+         reported = std::move(current);
+         return true;
+      }
+      return false;
+   }
+};
+static ConfirmedTable<HighScoreEntry> highScores;
+static ConfirmedTable<ChampionEntry> modeChampions;
 
 // Game tracking. 'game_over' must be read identically on two consecutive polls to be taken into account: it is read
 // unsynchronized with the emulation, and machines hold transient values while booting.
@@ -93,15 +146,39 @@ static std::optional<bool> candidateGameOver;
 static std::chrono::steady_clock::time_point gameStartTime;
 static int lastPlayerCount = 0; // Last readings while playing, used if the machine clears them at game over
 static std::vector<double> lastScores;
+static std::vector<AuditValue> attractAudits; // Audits last read with the game over, the reference a game's counts are taken from
+static std::vector<AuditValue> gameStartAudits;
+static std::vector<AuditValue> lastAudits; // Last reading while playing
 static bool warnedNoGameOver = false;
 
 static constexpr std::string_view highScoresPrefix = "high_scores\\"sv;
 static constexpr std::string_view gameStatePrefix = "game_state\\"sv;
+static constexpr std::string_view modeChampionsPrefix = "mode_champions\\"sv;
+static constexpr std::string_view auditsPrefix = "audits\\"sv;
+static constexpr std::string_view statePrefixes[] = { highScoresPrefix, gameStatePrefix, modeChampionsPrefix, auditsPrefix };
+
+static std::string_view PrefixOf(const std::string_view path)
+{
+   const auto it = std::ranges::find_if(statePrefixes, [&](std::string_view prefix) { return path.starts_with(prefix); });
+   return it == std::end(statePrefixes) ? ""sv : *it;
+}
 
 static bool HasGameStates(const StateSrcId& src)
 {
    return std::any_of(src.stateDefs, src.stateDefs + (src.stateDefs ? src.nStates : 0u),
       [](const StateDef& def) { return def.desc != nullptr && (std::string_view(def.desc).starts_with(highScoresPrefix) || std::string_view(def.desc).starts_with(gameStatePrefix)); });
+}
+
+// Find or add the entry of a table that has the given label and short label
+template <typename T> static T& EntryOf(std::vector<T>& table, const std::string& label, const std::string& shortLabel)
+{
+   const auto it = std::ranges::find_if(table, [&](const T& e) { return e.shortLabel == shortLabel && e.label == label; });
+   if (it != table.end())
+      return *it;
+   T& entry = table.emplace_back();
+   entry.label = label;
+   entry.shortLabel = shortLabel;
+   return entry;
 }
 
 // Memory map states of the first PinMAME game that has some. Must be called inside stateSources->With
@@ -153,13 +230,49 @@ static Snapshot ReadSnapshot(const StateSrcId& src)
       if (def.GetState == nullptr || def.desc == nullptr)
          continue;
       const std::string_view path = def.desc;
-      const std::string_view prefix = path.starts_with(highScoresPrefix) ? highScoresPrefix : path.starts_with(gameStatePrefix) ? gameStatePrefix : ""sv;
+      const std::string_view prefix = PrefixOf(path);
       if (prefix.empty())
          continue;
       const size_t sep = path.find('\\', prefix.length());
       if (sep == std::string_view::npos)
          continue;
       const std::string_view key = path.substr(prefix.length(), sep - prefix.length());
+      const std::string label = def.name ? def.name : "";
+
+      // String states return a buffer owned by libpinmame and reused by the next call: copied right away
+      const auto readString = [&def]() -> std::string
+      {
+         const char* str = nullptr;
+         def.GetState(def.callContext, &str);
+         return str ? str : "";
+      };
+
+      if (prefix == auditsPrefix)
+      {
+         // 'audits\<group...>\<number>\<short label>': numeric counters only (timestamps are not published, a few are text)
+         if (def.dataFormat == CTLPI_STATE_FORMAT_STRING)
+            continue;
+         const std::optional<double> value = ReadNumber(def);
+         const size_t numberSep = path.rfind('\\');
+         const size_t groupEnd = numberSep == std::string_view::npos ? std::string_view::npos : path.rfind('\\', numberSep - 1);
+         if (!value || groupEnd == std::string_view::npos)
+            continue;
+         const std::string group = groupEnd > prefix.length() ? std::string(path.substr(prefix.length(), groupEnd - prefix.length())) : std::string();
+         snap.audits.push_back({ group, label, *value });
+         continue;
+      }
+
+      if (prefix == modeChampionsPrefix)
+      {
+         // 'mode_champions\<field>\<short label>': pair the fields that share a label and short label
+         ChampionEntry& entry = EntryOf(snap.modeChampions, label, std::string(path.substr(sep + 1)));
+         if (key == "initials"sv)
+            entry.initials = def.dataFormat == CTLPI_STATE_FORMAT_STRING ? readString() : ""s;
+         else if (def.dataFormat != CTLPI_STATE_FORMAT_STRING)
+            if (const std::optional<double> value = ReadNumber(def); value)
+               entry.values.emplace_back(std::string(key), *value);
+         continue;
+      }
 
       if (prefix == gameStatePrefix)
       {
@@ -184,28 +297,21 @@ static Snapshot ReadSnapshot(const StateSrcId& src)
          continue;
       }
 
-      // High score table: pair the fields that share a label and short label
+      // High score table: 'high_scores\<field>\<short label>', pair the fields that share a label and short label
       if (key != "score"sv && key != "initials"sv)
          continue;
-      const std::string shortLabel(path.substr(sep + 1));
-      const std::string label = def.name ? def.name : "";
-      auto it = std::ranges::find_if(snap.highScores, [&](const HighScoreEntry& e) { return e.shortLabel == shortLabel && e.label == label; });
-      if (it == snap.highScores.end())
-      {
-         snap.highScores.push_back({ label, shortLabel, {}, 0. });
-         it = snap.highScores.end() - 1;
-      }
+      HighScoreEntry& entry = EntryOf(snap.highScores, label, std::string(path.substr(sep + 1)));
       if (def.dataFormat == CTLPI_STATE_FORMAT_STRING)
       {
-         const char* str = nullptr;
-         def.GetState(def.callContext, &str); // Owned by libpinmame and reused by the next call: copied right away
-         if (key == "initials"sv && str)
-            it->initials = str;
+         if (key == "initials"sv)
+            entry.initials = readString();
       }
       else if (key == "score"sv)
-         it->score = ReadNumber(def).value_or(0.);
+         entry.score = ReadNumber(def).value_or(0.);
    }
    std::stable_sort(snap.highScores.begin(), snap.highScores.end(), [](const HighScoreEntry& a, const HighScoreEntry& b) { return a.score > b.score; });
+   // States come sorted by field then short label, which would put the champions with a 'counter' field first
+   std::stable_sort(snap.modeChampions.begin(), snap.modeChampions.end(), [](const ChampionEntry& a, const ChampionEntry& b) { return a.label < b.label; });
    return snap;
 }
 
@@ -270,13 +376,33 @@ static std::filesystem::path SettingPath(const std::string& configured, const ch
    return configured.empty() ? prefPath / defaultName : PluginStrings::PathFromUTF8(configured);
 }
 
-static void WriteHighScoreFile(const std::vector<HighScoreEntry>& scores, const char* reason)
+static std::string ChampionsJson(const std::vector<ChampionEntry>& champions, const std::string_view indent)
+{
+   std::string json = "[";
+   for (size_t i = 0; i < champions.size(); i++)
+   {
+      const ChampionEntry& e = champions[i];
+      json += i == 0 ? "" : ",";
+      json += std::format("{}{{ \"label\": \"{}\", \"shortLabel\": \"{}\", \"initials\": \"{}\"", indent, JsonEscape(e.label), JsonEscape(e.shortLabel), JsonEscape(e.initials));
+      for (const auto& [field, value] : e.values)
+         json += std::format(", \"{}\": {:.0f}", JsonEscape(field), value);
+      json += " }";
+   }
+   json += champions.empty() || !indent.starts_with('\n') ? "]" : "\n  ]"; // Event log lines must stay on one line
+   return json;
+}
+
+// The high score file holds the machine's current tables: high scores, and mode champions if the map has any
+static void WriteHighScoreFile(const char* reason)
 {
    std::string json = "{\n";
    json += std::format("  \"game\": \"{}\",\n", GameKey());
    json += std::format("  \"timestamp\": \"{}\",\n", Timestamp());
    json += std::format("  \"reason\": \"{}\",\n", reason);
-   json += "  \"highScores\": " + HighScoresJson(scores, "\n    ") + "\n}\n";
+   json += "  \"highScores\": " + HighScoresJson(highScores.reported, "\n    ");
+   if (!modeChampions.reported.empty())
+      json += ",\n  \"modeChampions\": " + ChampionsJson(modeChampions.reported, "\n    ");
+   json += "\n}\n";
 
    // Write then rename, so that external readers never see a partial file
    const std::filesystem::path path = SettingPath(outputFileProp_Get(), "highscores.json");
@@ -306,14 +432,52 @@ static void AppendEvent(const std::string& type, const std::string& fields)
       LOGE("Failed to append to "s + PluginStrings::PathToUTF8(path));
 }
 
-static void OnHighScores(const std::vector<HighScoreEntry>& scores, const char* reason)
+// Labels of the entries that differ between two versions of a table (added, removed or changed)
+template <typename T> static std::string ChangedLabelsJson(const std::vector<T>& before, const std::vector<T>& after)
 {
-   WriteHighScoreFile(scores, reason);
-   AppendEvent("high_scores", std::format("\"reason\": \"{}\", \"highScores\": {}", reason, HighScoresJson(scores, " ")));
+   std::vector<std::string> labels;
+   for (const T& e : after)
+      if (std::ranges::find(before, e) == before.end())
+         labels.push_back(e.label);
+   std::string json = "[";
+   for (size_t i = 0; i < labels.size(); i++)
+      json += std::format("{}\"{}\"", i == 0 ? "" : ", ", JsonEscape(labels[i]));
+   return json + "]";
+}
+
+static void OnHighScores(const char* reason, const std::vector<HighScoreEntry>* before = nullptr)
+{
+   WriteHighScoreFile(reason);
+   AppendEvent("high_scores", std::format("\"reason\": \"{}\"{}, \"highScores\": {}", reason,
+      before ? ", \"changed\": "s + ChangedLabelsJson(*before, highScores.reported) : ""s, HighScoresJson(highScores.reported, " ")));
    LOGI("High scores ("s + reason + ") exported"s);
 }
 
-static void OnGameEnd(int playerCount, const std::vector<double>& scores, bool complete)
+static void OnModeChampions(const char* reason, const std::vector<ChampionEntry>* before = nullptr)
+{
+   WriteHighScoreFile(reason);
+   AppendEvent("mode_champions", std::format("\"reason\": \"{}\"{}, \"modeChampions\": {}", reason,
+      before ? ", \"changed\": "s + ChangedLabelsJson(*before, modeChampions.reported) : ""s, ChampionsJson(modeChampions.reported, " ")));
+   LOGI("Mode champions ("s + reason + ") exported"s);
+}
+
+// What the machine's audits counted between two readings: the counters that changed, with how much
+static std::string AuditDiffJson(const std::vector<AuditValue>& before, const std::vector<AuditValue>& after)
+{
+   std::string json = "[";
+   bool first = true;
+   // Both readings come from the same map, so the same audits in the same order; checked anyway
+   for (size_t i = 0; i < before.size() && i < after.size(); i++)
+   {
+      if (before[i].group != after[i].group || before[i].label != after[i].label || before[i].value == after[i].value)
+         continue;
+      json += std::format("{}{{ \"group\": \"{}\", \"label\": \"{}\", \"count\": {:.0f} }}", first ? "" : ", ", JsonEscape(after[i].group), JsonEscape(after[i].label), after[i].value - before[i].value);
+      first = false;
+   }
+   return json + "]";
+}
+
+static void OnGameEnd(int playerCount, const std::vector<double>& scores, const std::vector<AuditValue>& audits, bool complete)
 {
    const int players = std::clamp(playerCount, 1, std::max(1, static_cast<int>(scores.size())));
    std::string list = "[";
@@ -321,27 +485,22 @@ static void OnGameEnd(int playerCount, const std::vector<double>& scores, bool c
       list += std::format("{}{{ \"player\": {}, \"score\": {:.0f} }}", i == 0 ? "" : ", ", i + 1, scores[i]);
    list += "]";
    const auto duration = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - gameStartTime).count();
-   AppendEvent("game_end", std::format("\"complete\": {}, \"duration\": {}, \"players\": {}, \"scores\": {}", complete ? "true" : "false", duration, players, list));
+   std::string fields = std::format("\"complete\": {}, \"duration\": {}, \"players\": {}, \"scores\": {}", complete ? "true" : "false", duration, players, list);
+   if (!gameStartAudits.empty())
+      fields += ", \"audits\": " + AuditDiffJson(gameStartAudits, audits);
+   AppendEvent("game_end", fields);
    LOGI(std::format("Game ended ({}), {} player(s)", complete ? "game over" : "emulation stopped", players));
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // Change detection
 
-// High score table: written once two consecutive polls read the same change (the machine rewrites its table in several steps,
-// shifting entries then initials, and a single unsynchronized read may catch a torn or intermediate state)
-static void UpdateHighScores(std::vector<HighScoreEntry> current)
+static void UpdateTables(Snapshot& snap)
 {
-   if (current == lastWritten)
-      pendingScores.reset(); // Transient difference, gone again
-   else if (!pendingScores || *pendingScores != current)
-      pendingScores = std::move(current); // First sighting: wait for the next poll to confirm it
-   else
-   {
-      pendingScores.reset();
-      lastWritten = std::move(current);
-      OnHighScores(lastWritten, "changed");
-   }
+   if (std::vector<HighScoreEntry> before = highScores.reported; highScores.Update(std::move(snap.highScores)))
+      OnHighScores("changed", &before);
+   if (std::vector<ChampionEntry> before = modeChampions.reported; modeChampions.Update(std::move(snap.modeChampions)))
+      OnModeChampions("changed", &before);
 }
 
 static int PlayerCount(const Snapshot& snap)
@@ -367,11 +526,17 @@ static void UpdateGame(const Snapshot& snap)
       warnedNoGameOver = true;
       return;
    }
-   if (gamePhase == GamePhase::Playing && !*snap.gameOver && !snap.ignoreScores)
+   if (gamePhase == GamePhase::Playing && !*snap.gameOver)
    {
-      lastScores = snap.scores;
-      lastPlayerCount = PlayerCount(snap);
+      lastAudits = snap.audits;
+      if (!snap.ignoreScores)
+      {
+         lastScores = snap.scores;
+         lastPlayerCount = PlayerCount(snap);
+      }
    }
+   else if (gamePhase != GamePhase::Playing && *snap.gameOver)
+      attractAudits = snap.audits; // Taken before a game starts: game_over may only be seen false a poll or two after the start
    if (confirmedGameOver != snap.gameOver)
    {
       if (candidateGameOver != snap.gameOver)
@@ -388,7 +553,7 @@ static void UpdateGame(const Snapshot& snap)
             // Final scores: the platform's own copy if it keeps one, else the score memory, else the last reading while playing
             const auto any = [](const std::vector<double>& v) { return std::ranges::any_of(v, [](double s) { return s > 0.; }); };
             const std::vector<double>& scores = any(snap.finalScores) ? snap.finalScores : (!snap.ignoreScores && any(snap.scores)) ? snap.scores : lastScores;
-            OnGameEnd(lastPlayerCount, scores, true);
+            OnGameEnd(lastPlayerCount, scores, snap.audits, true);
          }
          gamePhase = GamePhase::Attract;
          return;
@@ -405,6 +570,8 @@ static void UpdateGame(const Snapshot& snap)
       gameStartTime = std::chrono::steady_clock::now();
       lastScores = snap.scores;
       lastPlayerCount = PlayerCount(snap);
+      gameStartAudits = attractAudits;
+      lastAudits = snap.audits;
       AppendEvent("game_start", "");
       LOGI("Game started"s);
    }
@@ -414,12 +581,15 @@ static void UpdateGame(const Snapshot& snap)
 static void EndTracking()
 {
    if (gamePhase == GamePhase::Playing)
-      OnGameEnd(lastPlayerCount, lastScores, false);
+      OnGameEnd(lastPlayerCount, lastScores, lastAudits, false);
    gamePhase = GamePhase::Unknown;
    confirmedGameOver.reset();
    candidateGameOver.reset();
    lastScores.clear();
    lastPlayerCount = 0;
+   attractAudits.clear();
+   gameStartAudits.clear();
+   lastAudits.clear();
    warnedNoGameOver = false;
 }
 
@@ -431,8 +601,8 @@ static void MSGPIAPI Poll(void*)
       return;
    if (std::optional<Snapshot> snap = Read(); snap)
    {
-      UpdateHighScores(std::move(snap->highScores));
-      UpdateGame(*snap);
+      UpdateGame(*snap); // First, so that a game's end is logged before the table changes it brought
+      UpdateTables(*snap);
    }
    pollQueued = true;
    msgApi->RunOnMainThread(endpointId, 1., Poll, nullptr);
@@ -450,8 +620,8 @@ static void OnStateSourcesAboutToChange()
 static void OnStateSourcesChanged()
 {
    watching = false;
-   pendingScores.reset();
-   lastWritten.clear();
+   highScores.Reset({});
+   modeChampions.Reset({});
    if (unloading)
       return;
    std::optional<uint32_t> gameEndpoint;
@@ -473,10 +643,13 @@ static void OnStateSourcesChanged()
       return; // States of a machine that is not running
    watching = true;
    EndTracking(); // Fresh game tracking state
-   lastWritten = std::move(initial->highScores);
-   if (!lastWritten.empty())
-      OnHighScores(lastWritten, "start");
    UpdateGame(*initial);
+   highScores.Reset(std::move(initial->highScores));
+   modeChampions.Reset(std::move(initial->modeChampions));
+   if (!highScores.reported.empty())
+      OnHighScores("start");
+   if (!modeChampions.reported.empty())
+      OnModeChampions("start");
    if (!pollQueued)
    {
       pollQueued = true;
