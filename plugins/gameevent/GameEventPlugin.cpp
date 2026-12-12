@@ -46,8 +46,8 @@ static uint32_t endpointId = 0;
 static std::filesystem::path prefPath;
 static unsigned int readMemoryId = 0;
 
-MSGPI_FILE_VAL_SETTING(outputFileProp, "OutputFile", "High score file", "JSON file holding the high score table (empty = highscores.json in the VPX preference folder)", true, "", "json", 1024);
-MSGPI_FILE_VAL_SETTING(eventFileProp, "EventFile", "Event log file", "JSON Lines file events are appended to (empty = game-events.jsonl in the VPX preference folder)", true, "", "jsonl", 1024);
+MSGPI_FILE_VAL_SETTING(outputFileProp, "OutputFile", "High score file", "JSON file holding the high score table (empty = gameevent/highscores.json in the VPX preference folder)", true, "", "json", 1024);
+MSGPI_FILE_VAL_SETTING(eventFileProp, "EventFile", "Event log file", "JSON Lines file events are appended to (empty = gameevent/game-events.jsonl in the VPX preference folder)", true, "", "jsonl", 1024);
 
 LPI_USE_CPP();
 #define LOGI GameEvent::LPI_LOGI_CPP
@@ -376,9 +376,17 @@ static std::string HighScoresJson(const std::vector<HighScoreEntry>& scores, con
    return json;
 }
 
+// Unless configured, files go in the plugin's own folder inside the VPX preference folder, created on first use
 static std::filesystem::path SettingPath(const std::string& configured, const char* defaultName)
 {
-   return configured.empty() ? prefPath / defaultName : PluginStrings::PathFromUTF8(configured);
+   if (!configured.empty())
+      return PluginStrings::PathFromUTF8(configured);
+   const std::filesystem::path folder = prefPath / "gameevent"sv;
+   std::error_code ec;
+   std::filesystem::create_directories(folder, ec);
+   if (ec)
+      LOGE("Failed to create "s + PluginStrings::PathToUTF8(folder) + ": "s + ec.message());
+   return folder / defaultName;
 }
 
 static std::string ChampionsJson(const std::vector<ChampionEntry>& champions, const std::string_view indent)
